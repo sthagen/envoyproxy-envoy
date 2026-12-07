@@ -1,8 +1,19 @@
 use crate::buffer::EnvoyBuffer;
 use crate::{
-  abi, bytes_to_module_buffer, drop_wrapped_c_void_ptr, ffi_export, str_to_module_buffer,
-  strs_to_module_buffers, wrap_into_c_void_ptr, CompletionCallback, EnvoyCounterId,
-  EnvoyCounterVecId, EnvoyGaugeId, EnvoyGaugeVecId, EnvoyHistogramId, EnvoyHistogramVecId,
+  abi,
+  bytes_to_module_buffer,
+  drop_wrapped_c_void_ptr,
+  ffi_export,
+  str_to_module_buffer,
+  strs_to_module_buffers,
+  wrap_into_c_void_ptr,
+  CompletionCallback,
+  EnvoyCounterId,
+  EnvoyCounterVecId,
+  EnvoyGaugeId,
+  EnvoyGaugeVecId,
+  EnvoyHistogramId,
+  EnvoyHistogramVecId,
   NEW_CLUSTER_CONFIG_FUNCTION,
 };
 #[cfg(any(test, feature = "mock"))]
@@ -19,7 +30,9 @@ type WorkerSlotPayload = Box<dyn Any + Send + Sync>;
 ///
 /// This trait must be implemented by the module to handle cluster configuration.
 /// The object is created when the corresponding Envoy cluster configuration is loaded, and
-/// it is dropped when the corresponding Envoy cluster configuration is destroyed.
+/// it is dropped when the corresponding Envoy cluster configuration is destroyed. Envoy drops it
+/// on the main thread, once nothing that uses the configuration remains, which can be after the
+/// [`Cluster`] when a worker slot payload or a pending async host selection outlives it.
 ///
 /// Implementations must be `Send + Sync` since they may be accessed from multiple threads.
 pub trait ClusterConfig: Send + Sync {
@@ -72,8 +85,7 @@ pub trait Cluster: Send + Sync {
   /// default implementation is a no-op.
   ///
   /// * `envoy_cluster` provides access to the underlying Envoy cluster object.
-  /// * `event_id` is the module-defined identifier supplied at the main-thread fan-out call
-  ///   site.
+  /// * `event_id` is the module-defined identifier supplied at the main-thread fan-out call site.
   fn on_worker_event(&self, _envoy_cluster: &dyn EnvoyCluster, _event_id: u64) {}
 
   /// Called when the server initialization is complete (PostInit lifecycle stage).
@@ -100,7 +112,9 @@ pub trait Cluster: Send + Sync {
   }
 
   /// Called on the main thread when an HTTP callout initiated by
-  /// [`EnvoyCluster::send_http_callout`] receives a response or fails.
+  /// [`EnvoyCluster::send_http_callout`] receives a response or fails. Envoy reports a failure from
+  /// a later callback, and does not call this for the callouts in flight when the cluster is
+  /// destroyed.
   ///
   /// * `envoy_cluster` can be used to interact with the underlying Envoy cluster object.
   /// * `callout_id` is the ID of the callout returned by [`EnvoyCluster::send_http_callout`].
@@ -148,14 +162,25 @@ pub enum PackedAddress {
   V6([u8; 16], u16),
 }
 
-/// A handle for canceling an in-progress asynchronous host selection.
+/// A handle that Envoy releases once it is done with an asynchronous host selection.
 ///
-/// When the stream is destroyed before async host selection completes (e.g., due to a timeout),
-/// Envoy calls [`AsyncHostSelectionHandle::cancel`]. After cancellation, the module must not
-/// call the async completion callback for this operation.
+/// Envoy calls [`AsyncHostSelectionHandle::cancel`] once it is done with the selection. That
+/// happens when the request gives the selection up first, such as on a stream timeout, and also
+/// after Envoy delivered the result the module passed to
+/// [`EnvoyAsyncHostSelectionComplete::complete`]. The handle is dropped right after the call. A
+/// module that must know whether it already completed the selection records whether it called
+/// `complete`, and after a cancellation it must not call the async completion callback for this
+/// operation.
+///
+/// Envoy calls `cancel` on the thread that called [`ClusterLb::choose_host`], and a module thread
+/// can be inside `complete` for the same selection at that moment. A request can hold the
+/// selection after its cluster was removed or replaced, so `cancel` and the drop can run after the
+/// [`ClusterLb`] and the [`Cluster`] are dropped, though always before the [`ClusterConfig`] is.
+/// The handle therefore must not reach load balancer or cluster state it does not own.
 pub trait AsyncHostSelectionHandle: Send {
-  /// Cancel the async host selection. After this call, the module must not deliver a result
-  /// for this operation.
+  /// Called once when Envoy is done with the selection, after a delivered result as well as on a
+  /// cancellation. After this call, the module must not deliver a result for this operation. The
+  /// selection's request context may already be gone, so this must not read it.
   fn cancel(&mut self);
 }
 
@@ -164,21 +189,43 @@ pub trait AsyncHostSelectionHandle: Send {
 /// This is passed to [`ClusterLb::choose_host`] and must be stored by the module when returning
 /// [`HostSelectionResult::AsyncPending`]. The module calls
 /// [`EnvoyAsyncHostSelectionComplete::complete`] to deliver the async result.
+///
+/// The completion gives no access to the request's context. Envoy owns that context and frees it
+/// when the request ends, and it reports that end to the module only through
+/// [`AsyncHostSelectionHandle::cancel`], which can run while Envoy is already tearing the request
+/// down, so a module cannot order a read of the context against that teardown. A module that
+/// needs request data to finish the selection, such as a header or the hash key, copies it from
+/// the `context` passed to [`ClusterLb::choose_host`] before it returns
+/// [`HostSelectionResult::AsyncPending`].
+///
+/// ```compile_fail,E0599
+/// use envoy_proxy_dynamic_modules_rust_sdk::EnvoyAsyncHostSelectionComplete;
+///
+/// fn read_request_context(completion: Box<dyn EnvoyAsyncHostSelectionComplete>) {
+///   let _ = completion.request_context();
+/// }
+/// ```
 #[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyAsyncHostSelectionComplete: Send {
-  /// Delivers the async host selection result and consumes the completion. `host` is the selected
-  /// host, or `None` on failure; `details` describes the outcome. Taking `self` by value means the
-  /// context borrowed via `request_context` cannot be read after the result is delivered.
+  /// Passes the async host selection result to Envoy and consumes the completion. `host` is the
+  /// selected host, or `None` on failure; `details` describes the outcome.
+  ///
+  /// The module may call this from any thread, inside [`ClusterLb::choose_host`] included. Envoy
+  /// delivers the result later on the thread that called `choose_host`, never inside this call.
+  /// Envoy drops the result when `choose_host` answered synchronously and when the selection was
+  /// cancelled first. It also drops a result for a load balancer that is already gone, so the
+  /// request then waits for its own timeout, which is a known limitation. Envoy tells selections
+  /// apart by their request context, which every attempt of the same request shares and which a
+  /// later request can reuse once the earlier one is gone, so a result that arrives after another
+  /// selection with the same context has started on this load balancer counts as the result of
+  /// that selection. A module that holds one lock across `complete` and
+  /// [`AsyncHostSelectionHandle::cancel`] for a selection, and skips `complete` once `cancel` has
+  /// run, never hands Envoy such a result.
   fn complete(
     self: Box<Self>,
     host: Option<abi::envoy_dynamic_module_type_cluster_host_envoy_ptr>,
     details: &str,
   );
-
-  /// The request context `choose_host` received, or `None` when there was none (e.g. health-check
-  /// selections). The view's lifetime is tied to the completion, so it cannot outlive it or
-  /// survive `complete`.
-  fn request_context<'a>(&'a self) -> Option<ClusterLbContextRef<'a>>;
 }
 
 /// The module-side load balancer instance.
@@ -197,6 +244,9 @@ pub trait ClusterLb: Send {
   /// [`HostSelectionResult::AsyncPending`]. The module stores it and later calls
   /// [`EnvoyAsyncHostSelectionComplete::complete`] to deliver the result.
   /// For synchronous results, `async_completion` can be ignored.
+  ///
+  /// The `context` is valid only during this call. A module that returns
+  /// [`HostSelectionResult::AsyncPending`] copies what it needs from it before returning.
   fn choose_host(
     &mut self,
     context: Option<&dyn ClusterLbContext>,
@@ -362,11 +412,28 @@ pub trait ClusterLbContext {
     entries: &'a [(&'a str, &'a str)],
   ) -> bool;
 
+  /// Merges a serialized `google.protobuf.Struct` into the request's dynamic metadata under
+  /// `namespace`. Existing entries with the same key are overwritten. An empty struct is a no-op
+  /// and does not create the namespace.
+  ///
+  /// Returns `true` if the struct was merged, `false` if the request has no stream info or the
+  /// buffer does not parse as a `google.protobuf.Struct`.
+  fn set_dynamic_metadata_struct(&self, namespace: &str, serialized_struct: &[u8]) -> bool;
+
+  /// Sets the `typed_filter_metadata` entry of the request's dynamic metadata under `namespace`
+  /// from a serialized `google.protobuf.Any`, replacing an existing entry.
+  ///
+  /// Returns `true` if the entry was set, `false` if the request has no stream info or the buffer
+  /// does not parse as a `google.protobuf.Any` with a type URL.
+  fn set_dynamic_typed_metadata(&self, namespace: &str, serialized_any: &[u8]) -> bool;
+
   /// Creates a per-worker timer on this request's worker dispatcher.
   ///
-  /// The worker dispatcher is captured on this load balancer for the duration of host selection,
-  /// so this is callable during [`ClusterLb::choose_host`]. The timer is not armed on creation;
-  /// call [`EnvoyClusterWorkerTimer::enable`] to arm it. When it fires,
+  /// The worker dispatcher is captured on this load balancer during host selection for a request
+  /// with a downstream connection, so this is callable during [`ClusterLb::choose_host`] once such
+  /// a request has run on this worker. A worker whose load balancer has only served async client
+  /// streams gets `None`. The timer is not armed on creation. Call
+  /// [`EnvoyClusterWorkerTimer::enable`] to arm it. When it fires,
   /// [`ClusterLb::on_worker_timer_fired`] is invoked on this same worker thread.
   ///
   /// Returns `None` if no worker dispatcher is available. The returned handle owns the underlying
@@ -420,8 +487,10 @@ pub trait EnvoyCluster: Send + Sync {
 
   /// Signal that the cluster's initial host discovery is complete.
   ///
-  /// This must be called during or after [`Cluster::on_init`] to allow Envoy to start
-  /// routing traffic to this cluster.
+  /// This must be called from [`ClusterConfig::new_cluster`] onward to allow Envoy to start
+  /// routing traffic to this cluster. Called before [`Cluster::on_init`] returns, for example
+  /// inside [`ClusterConfig::new_cluster`], it takes effect once [`Cluster::on_init`] returns.
+  /// Otherwise it takes effect from a later callback on the main thread.
   fn pre_init_complete(&self);
 
   /// Back the cluster's cross-priority host map with a persistent map instead of the default
@@ -536,14 +605,20 @@ pub trait EnvoyCluster: Send + Sync {
   /// Create a new implementation of the [`EnvoyClusterScheduler`] trait.
   ///
   /// This can be used to schedule an event to the main thread where the cluster is running.
+  ///
+  /// This must only be called on the main thread, e.g. during the cluster creation or from the
+  /// main thread hooks. Only the returned scheduler can be used from any thread.
   fn new_scheduler(&self) -> Box<dyn EnvoyClusterScheduler>;
 
   /// Posts the module's worker-event hook to every worker thread registered with the server's
-  /// thread-local engine. The main thread is excluded. Must be called from the main thread.
+  /// thread-local engine. The main thread is excluded. Must be called from the main thread. Called
+  /// inside [`ClusterConfig::new_cluster`], the events are posted once it returns. Once Envoy
+  /// stopped its workers at exit, this does nothing.
   fn run_on_all_workers(&self, event_id: u64);
 
   /// Publishes a raw opaque pointer to every registered thread's worker slot. Must be called
-  /// from the main thread. Most callers should prefer the typed
+  /// from the main thread. Once Envoy stopped its workers at exit, the pointer is released through
+  /// the destroy hook right away. Most callers should prefer the typed
   /// [`EnvoyClusterWorkerSlotExt::worker_slot_set`].
   fn worker_slot_set_raw(
     &self,
@@ -565,7 +640,8 @@ pub trait EnvoyCluster: Send + Sync {
   ///
   /// This must be called on the main thread. The request requires `:method`, `:path`, and `host`
   /// headers to be present. To call from other threads, use the scheduler mechanism to post an
-  /// event to the main thread first.
+  /// event to the main thread first. Off the main thread this reports an Envoy bug and returns
+  /// `CannotCreateRequest`.
   ///
   /// Returns a tuple of the callout initialization result and the callout ID. The callout ID is
   /// only valid if the result is `Success`.
@@ -583,7 +659,8 @@ pub trait EnvoyCluster: Send + Sync {
 /// `&dyn EnvoyCluster` in their callbacks.
 pub trait EnvoyClusterWorkerSlotExt {
   /// Publishes an `Arc<T>` to every registered thread's worker slot. Replaces any prior payload.
-  /// Must be called from the main thread.
+  /// Must be called from the main thread. Once Envoy stopped its workers at exit, `value` is
+  /// dropped before this returns and the prior payload stays.
   fn worker_slot_set<T: Send + Sync + 'static>(&self, value: Arc<T>);
 
   /// Returns the current `Arc<T>` for this thread, or `None` if the slot has not been populated
@@ -839,6 +916,37 @@ pub trait EnvoyClusterLoadBalancer: Send {
     index: usize,
     is_added: bool,
   ) -> Option<PackedAddress>;
+
+  /// Returns how many hosts changed health since the previous update this worker applied, so the
+  /// module can patch its healthy set from the current [`ClusterLb::on_host_membership_update`]
+  /// call instead of rereading every host. Envoy merges updates within the cluster's
+  /// `update_merge_window`, so one call can carry several health changes. Each host is listed
+  /// once, and hosts removed since the previous update are reported only by
+  /// [`EnvoyClusterLoadBalancer::get_member_update_host`]. It is only valid during the
+  /// `on_host_membership_update` callback.
+  ///
+  /// Returns `None` outside the callback, or when Envoy does not know which hosts changed health:
+  /// the cluster does not keep persistent host partitions, or a health refresh happened since the
+  /// previous update. A refresh covers every host, and with an active health checker it precedes a
+  /// worker's first update. The module must then reread the hosts it tracks.
+  fn get_member_update_health_changed_host_count(&self) -> Option<usize>;
+
+  /// Returns a host whose health changed since the previous update this worker applied, with its
+  /// priority and current health. The health is read when this is called, so it can be newer than
+  /// the host lists of the same update. The host pointer stays valid while the host is in the
+  /// cluster's host set. Valid indexes are below
+  /// [`EnvoyClusterLoadBalancer::get_member_update_health_changed_host_count`]. It is only valid
+  /// during the `on_host_membership_update` callback.
+  ///
+  /// Returns `None` when the index is out of bounds or the count is unknown.
+  fn get_member_update_health_changed_host(
+    &self,
+    index: usize,
+  ) -> Option<(
+    abi::envoy_dynamic_module_type_cluster_host_envoy_ptr,
+    u32,
+    abi::envoy_dynamic_module_type_host_health,
+  )>;
 }
 
 /// A per-worker timer handle, created via [`EnvoyClusterLoadBalancer::worker_timer_new`].
@@ -954,6 +1062,15 @@ impl EnvoyResolvedHistogram {
 #[cfg_attr(any(test, feature = "mock"), automock)]
 #[allow(clippy::needless_lifetimes)]
 pub trait EnvoyClusterMetrics: Send + Sync {
+  /// Make the cluster keep persistent host partitions, as if its `ClusterConfig` set
+  /// `use_persistent_host_partitions`. The same costs apply, so pair it with
+  /// [`EnvoyCluster::use_persistent_host_map`].
+  ///
+  /// This is optional and must be called during config creation, before the cluster and its host
+  /// sets exist. Returns `false` if called later or if the cluster's `lb_policy` is not
+  /// `CLUSTER_PROVIDED`.
+  fn use_persistent_host_partitions(&self) -> bool;
+
   // -------------------------------------------------------------------------
   // Define metrics (call during config creation).
   // -------------------------------------------------------------------------
@@ -1167,8 +1284,8 @@ impl EnvoyClusterImpl {
     metadata: &[Vec<(String, String, String)>],
   ) -> Option<Vec<abi::envoy_dynamic_module_type_cluster_host_envoy_ptr>> {
     let count = addresses.len();
-    // The host reads weights and localities up to count and expects a rectangular metadata block, so
-    // reject any inconsistent length before crossing the ABI to avoid an out of bounds read.
+    // The host reads weights and localities up to count and expects a rectangular metadata block,
+    // so reject any inconsistent length before crossing the ABI to avoid an out of bounds read.
     if hostnames.is_some_and(|hostnames| hostnames.len() != count) {
       return None;
     }
@@ -1970,11 +2087,46 @@ impl EnvoyClusterLoadBalancer for EnvoyClusterLoadBalancerImpl {
     match result.family {
       4 => {
         let mut v4 = [0u8; 4];
-        v4.copy_from_slice(&result.address_bytes[..4]);
+        v4.copy_from_slice(&result.address_bytes[.. 4]);
         Some(PackedAddress::V4(v4, result.port))
       },
       6 => Some(PackedAddress::V6(result.address_bytes, result.port)),
       _ => None,
+    }
+  }
+
+  fn get_member_update_health_changed_host_count(&self) -> Option<usize> {
+    let mut count = 0usize;
+    let known = unsafe {
+      abi::envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
+        self.raw, &mut count,
+      )
+    };
+    known.then_some(count)
+  }
+
+  fn get_member_update_health_changed_host(
+    &self,
+    index: usize,
+  ) -> Option<(
+    abi::envoy_dynamic_module_type_cluster_host_envoy_ptr,
+    u32,
+    abi::envoy_dynamic_module_type_host_health,
+  )> {
+    let mut priority = 0u32;
+    let mut health = abi::envoy_dynamic_module_type_host_health::Unhealthy;
+    let host = unsafe {
+      abi::envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
+        self.raw,
+        index,
+        &mut priority,
+        &mut health,
+      )
+    };
+    if host.is_null() {
+      None
+    } else {
+      Some((host, priority, health))
     }
   }
 }
@@ -2094,6 +2246,12 @@ fn cluster_metric_result_to_rust(
 }
 
 impl EnvoyClusterMetrics for EnvoyClusterMetricsImpl {
+  fn use_persistent_host_partitions(&self) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_cluster_config_use_persistent_host_partitions(self.raw)
+    }
+  }
+
   fn define_counter(
     &self,
     name: &str,
@@ -2469,14 +2627,6 @@ impl EnvoyAsyncHostSelectionComplete for EnvoyAsyncHostSelectionCompleteImpl {
       );
     }
   }
-
-  fn request_context(&self) -> Option<ClusterLbContextRef<'_>> {
-    // A null context pointer mirrors choose_host's `None` (e.g. health-check selections).
-    if self.raw_context.is_null() {
-      return None;
-    }
-    Some(ClusterLbContextRef::new(self.raw_context, self.raw_lb))
-  }
 }
 
 /// A view over a request's load-balancing context, valid only while the source it was obtained
@@ -2744,6 +2894,26 @@ impl ClusterLbContext for ClusterLbContextRef<'_> {
     }
   }
 
+  fn set_dynamic_metadata_struct(&self, namespace: &str, serialized_struct: &[u8]) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struct(
+        self.raw_context,
+        str_to_module_buffer(namespace),
+        bytes_to_module_buffer(serialized_struct),
+      )
+    }
+  }
+
+  fn set_dynamic_typed_metadata(&self, namespace: &str, serialized_any: &[u8]) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata(
+        self.raw_context,
+        str_to_module_buffer(namespace),
+        bytes_to_module_buffer(serialized_any),
+      )
+    }
+  }
+
   fn worker_timer_new(&self) -> Option<Box<dyn EnvoyClusterWorkerTimer>> {
     let raw_ptr =
       unsafe { abi::envoy_dynamic_module_callback_cluster_worker_timer_new(self.raw_lb) };
@@ -2900,7 +3070,7 @@ ffi_export! {
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_cluster_lb_choose_host")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_cluster_lb_choose_host(
   lb_module_ptr: abi::envoy_dynamic_module_type_cluster_lb_module_ptr,
   context_envoy_ptr: abi::envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
@@ -3239,6 +3409,24 @@ mod tests {
       .is_empty());
   }
 
+  // Checks the struct and typed wrappers forward the context, namespace and buffer unchanged.
+  #[test]
+  fn set_dynamic_metadata_struct_and_typed_forward_their_buffers() {
+    let context = ClusterLbContextRef::new(0x1 as _, std::ptr::null_mut());
+
+    assert!(context.set_dynamic_metadata_struct("dec", b"struct-bytes"));
+    assert!(context.set_dynamic_typed_metadata("dec", b"any-bytes"));
+    assert_eq!(
+      *crate::mod_test::MOCK_CLUSTER_LB_CONTEXT_SERIALIZED_METADATA
+        .lock()
+        .unwrap(),
+      vec![
+        ("struct", 0x1, "dec".to_owned(), b"struct-bytes".to_vec()),
+        ("typed", 0x1, "dec".to_owned(), b"any-bytes".to_vec()),
+      ]
+    );
+  }
+
   // The stub in `lib_test.rs` maps each priority to a scenario, so this drives the real wrapper's
   // size-then-fill handshake rather than a mock.
   #[test]
@@ -3291,7 +3479,7 @@ mod tests {
     let weights = vec![1, 2];
 
     assert!(cluster
-      .add_hosts_with_hostnames(&addresses, &hostnames[..1], &weights)
+      .add_hosts_with_hostnames(&addresses, &hostnames[.. 1], &weights)
       .is_none());
     assert!(crate::mod_test::MOCK_CLUSTER_ADD_HOSTS_WITH_HOSTNAMES_CALLS
       .lock()
@@ -3359,9 +3547,9 @@ mod tests {
         "sub-zone".to_owned(),
       ),
     ];
-    assert!(cluster.add_hosts(&addresses, &weights[..1]).is_none());
+    assert!(cluster.add_hosts(&addresses, &weights[.. 1]).is_none());
     assert!(cluster
-      .add_hosts_with_locality(&addresses, &weights, &localities[..1], &[])
+      .add_hosts_with_locality(&addresses, &weights, &localities[.. 1], &[])
       .is_none());
     let metadata_short = vec![vec![("f".to_owned(), "k".to_owned(), "v".to_owned())]];
     assert!(cluster
@@ -3396,30 +3584,47 @@ mod tests {
     );
   }
 
-  // The per-request accessor callbacks are satisfied by the link-time stubs in lib_test.rs.
+  // The stub in `lib_test.rs` accepts any non-null config.
   #[test]
-  fn request_context_present_when_context_retained() {
-    let completion = EnvoyAsyncHostSelectionCompleteImpl {
-      raw_lb: std::ptr::null_mut(),
-      // A non-null sentinel: the per-request callback stubs ignore the pointer value.
-      raw_context: 0x1 as *mut _,
+  fn use_persistent_host_partitions_forwards_to_envoy() {
+    let config = EnvoyClusterMetricsImpl {
+      raw: 0x1 as abi::envoy_dynamic_module_type_cluster_config_envoy_ptr,
     };
-
-    // Reads route through the per-request callbacks; the stubs report no hash / zero headers.
-    let ctx = completion
-      .request_context()
-      .expect("a retained context must be re-presented");
-    assert_eq!(ctx.compute_hash_key(), None);
-    assert_eq!(ctx.get_downstream_headers_size(), 0);
+    assert!(config.use_persistent_host_partitions());
+    let null_config = EnvoyClusterMetricsImpl {
+      raw: std::ptr::null_mut(),
+    };
+    assert!(!null_config.use_persistent_host_partitions());
   }
 
-  // A null context pointer yields None, matching choose_host (e.g. health-check selections).
+  // The stubs in `lib_test.rs` report two health-changed hosts for a null load balancer and an
+  // unknown count for any other.
   #[test]
-  fn request_context_absent_when_no_context() {
-    let completion = EnvoyAsyncHostSelectionCompleteImpl {
-      raw_lb: std::ptr::null_mut(),
-      raw_context: std::ptr::null_mut(),
-    };
-    assert!(completion.request_context().is_none());
+  fn get_member_update_health_changed_hosts_reads_count_and_hosts() {
+    let lb = EnvoyClusterLoadBalancerImpl::new(std::ptr::null_mut());
+    assert_eq!(lb.get_member_update_health_changed_host_count(), Some(2));
+
+    let (host, priority, health) = lb.get_member_update_health_changed_host(0).unwrap();
+    assert_eq!(host as usize, 0xAB);
+    assert_eq!(priority, 1);
+    assert_eq!(health, abi::envoy_dynamic_module_type_host_health::Degraded);
+    let (host, priority, health) = lb.get_member_update_health_changed_host(1).unwrap();
+    assert_eq!(host as usize, 0xCD);
+    assert_eq!(priority, 0);
+    assert_eq!(health, abi::envoy_dynamic_module_type_host_health::Healthy);
+    assert!(lb.get_member_update_health_changed_host(2).is_none());
+
+    let unknown =
+      EnvoyClusterLoadBalancerImpl::new(0x1 as abi::envoy_dynamic_module_type_cluster_lb_envoy_ptr);
+    assert_eq!(unknown.get_member_update_health_changed_host_count(), None);
+  }
+
+  // The per-request accessor callbacks are satisfied by the link-time stubs in lib_test.rs.
+  #[test]
+  fn cluster_lb_context_ref_reads_through_the_per_request_callbacks() {
+    // A non-null sentinel: the stubs ignore the pointer value, and report no hash and zero headers.
+    let ctx = ClusterLbContextRef::new(0x1 as _, std::ptr::null_mut());
+    assert_eq!(ctx.compute_hash_key(), None);
+    assert_eq!(ctx.get_downstream_headers_size(), 0);
   }
 }

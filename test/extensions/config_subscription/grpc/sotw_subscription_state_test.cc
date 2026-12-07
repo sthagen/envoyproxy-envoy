@@ -147,7 +147,15 @@ protected:
       std::ignore = response.add_resources()->PackFrom(resource(resource_name));
     }
     EXPECT_CALL(callbacks_,
-                onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), version_info));
+                onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), version_info))
+        .WillOnce([](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
+          for (size_t i = 0; i < resources.size(); ++i) {
+            EXPECT_NE(resources[i]->resource().GetArena(), nullptr);
+            if (i > 0) {
+              EXPECT_EQ(resources[i]->resource().GetArena(), resources[0]->resource().GetArena());
+            }
+          }
+        });
     return state_->handleResponse(response);
   }
 
@@ -459,15 +467,50 @@ TEST_F(SotwSubscriptionStateTest, TypeUrlMismatch) {
   std::ignore = response.add_resources()->PackFrom(resource("resource"));
   EXPECT_CALL(callbacks_,
               onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, _))
-      .WillOnce(Invoke([](Envoy::Config::ConfigUpdateFailureReason, const EnvoyException* e) {
+      .WillOnce([](Envoy::Config::ConfigUpdateFailureReason, const EnvoyException* e) {
         EXPECT_TRUE(IsSubstring(
             "", "",
             "type URL type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment embedded "
             "in an individual Any does not match the message-wide type URL badtypeurl",
             e->what()));
-      }));
+      });
   EXPECT_CALL(*ttl_timer_, disableTimer());
   state_->handleResponse(response);
+}
+
+TEST_F(SotwSubscriptionStateTest, WatchUpdateErrorNacksWithoutNotifyingAllWatches) {
+  envoy::service::discovery::v3::DiscoveryResponse response;
+  response.set_version_info("version1");
+  response.set_nonce("nonce1");
+  response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+  EXPECT_TRUE(response.add_resources()->PackFrom(resource("name1")));
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), _))
+      .WillOnce(Throw(WatchUpdateException("name1: bad, name2: worse")));
+  // The WatchMap has already notified the failing watches.
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  UpdateAck ack = state_->handleResponse(response);
+  EXPECT_EQ("nonce1", ack.nonce_);
+  EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Internal, ack.error_detail_.code());
+  EXPECT_EQ("name1: bad, name2: worse", ack.error_detail_.message());
+  // The NACKed version must not become the last good version.
+  EXPECT_EQ("", getNextDiscoveryRequestAckless()->version_info());
+}
+
+TEST_F(SotwSubscriptionStateTest, ResponseErrorNacksAndNotifiesAllWatches) {
+  envoy::service::discovery::v3::DiscoveryResponse response;
+  response.set_version_info("version1");
+  response.set_nonce("nonce1");
+  response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+  EXPECT_TRUE(response.add_resources()->PackFrom(resource("name1")));
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), _))
+      .WillOnce(Throw(EnvoyException("validator failed")));
+  EXPECT_CALL(callbacks_,
+              onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, _));
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  UpdateAck ack = state_->handleResponse(response);
+  EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Internal, ack.error_detail_.code());
+  EXPECT_EQ("validator failed", ack.error_detail_.message());
 }
 
 } // namespace

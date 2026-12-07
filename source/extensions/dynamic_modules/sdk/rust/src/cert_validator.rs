@@ -228,6 +228,15 @@ pub trait CertValidatorConfig: Send + Sync {
   /// Called during SSL context initialization. The return value should be a combination of
   /// SSL_VERIFY_* flags. For example, `0x03` for `SSL_VERIFY_PEER |
   /// SSL_VERIFY_FAIL_IF_NO_PEER_CERT`.
+  ///
+  /// On a downstream TLS context Envoy applies this mode, and the listener's
+  /// `require_client_certificate` setting can only add `SSL_VERIFY_PEER` and
+  /// `SSL_VERIFY_FAIL_IF_NO_PEER_CERT` to it, never remove a flag. A validator that returns `0x03`
+  /// rejects a client that sends no certificate whether or not `require_client_certificate` is set.
+  /// A validator that returns `0` gets no client certificate request, and with
+  /// `require_client_certificate` set Envoy requires a certificate but does not call
+  /// `do_verify_cert_chain`, so every client is rejected. A validator of client certificates must
+  /// therefore return at least `SSL_VERIFY_PEER`.
   fn get_ssl_verify_mode(&self, handshaker_provides_certificates: bool) -> i32;
 
   /// Get bytes to contribute to the session context hash.
@@ -243,7 +252,10 @@ pub trait CertValidatorConfig: Send + Sync {
 // =============================================================================
 
 use crate::{
-  drop_wrapped_c_void_ptr, ffi_export, wrap_into_c_void_ptr, NEW_CERT_VALIDATOR_CONFIG_FUNCTION,
+  drop_wrapped_c_void_ptr,
+  ffi_export,
+  wrap_into_c_void_ptr,
+  NEW_CERT_VALIDATOR_CONFIG_FUNCTION,
 };
 
 ffi_export! {
@@ -380,7 +392,7 @@ ffi_export! {
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_cert_validator_update_digest")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_cert_validator_update_digest(
   config_module_ptr: abi::envoy_dynamic_module_type_cert_validator_config_module_ptr,
   out_data: *mut abi::envoy_dynamic_module_type_module_buffer,
